@@ -1,0 +1,1806 @@
+"""Tests for Guard store migration-safe schema and credential handling."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+import types
+
+import pytest
+
+from codex_plugin_scanner.guard import store as guard_store_module
+from codex_plugin_scanner.guard.models import GuardReceipt
+from codex_plugin_scanner.guard.store import (
+    EncryptedFileSecretStore,
+    FallbackSecretStore,
+    GuardStore,
+    KeychainSecretStore,
+    SystemKeyringSecretStore,
+    _build_oauth_secret_store,
+    _build_secret_store,
+)
+
+
+class _FakeSystemKeyringModule:
+    def __init__(self) -> None:
+        self._secrets: dict[tuple[str, str], str] = {}
+        self.fail_on_set = False
+        self.get_password_calls = 0
+        self.set_password_calls = 0
+        self.get_password_calls_by_service: dict[str, int] = {}
+        self.set_password_calls_by_service: dict[str, int] = {}
+
+    @staticmethod
+    def get_keyring():
+        class _Backend:
+            priority = 1
+
+        return _Backend()
+
+    def set_password(self, service_name: str, secret_id: str, value: str) -> None:
+        if self.fail_on_set:
+            raise RuntimeError("system keyring unavailable")
+        self.set_password_calls += 1
+        self.set_password_calls_by_service[service_name] = self.set_password_calls_by_service.get(service_name, 0) + 1
+        self._secrets[(service_name, secret_id)] = value
+
+    def get_password(self, service_name: str, secret_id: str) -> str | None:
+        self.get_password_calls += 1
+        self.get_password_calls_by_service[service_name] = self.get_password_calls_by_service.get(service_name, 0) + 1
+        return self._secrets.get((service_name, secret_id))
+
+    def delete_password(self, service_name: str, secret_id: str) -> None:
+        self._secrets.pop((service_name, secret_id), None)
+
+
+def _install_fake_system_keyring(
+    monkeypatch,
+    *,
+    usable_macos_keychain: bool = True,
+) -> _FakeSystemKeyringModule:
+    module = _FakeSystemKeyringModule()
+    monkeypatch.setattr(SystemKeyringSecretStore, "_load_keyring_module", staticmethod(lambda: module))
+    monkeypatch.setattr(
+        SystemKeyringSecretStore,
+        "_macos_default_keychain_is_usable",
+        classmethod(lambda cls: usable_macos_keychain),
+    )
+    return module
+
+
+@pytest.fixture(autouse=True)
+def _default_store_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(guard_store_module.sys, "platform", "linux", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _clear_oauth_process_caches() -> None:
+    guard_store_module._OAUTH_SECRET_PAYLOAD_PROCESS_CACHE.clear()
+    guard_store_module._OAUTH_HEALTH_RESULT_PROCESS_CACHE.clear()
+    yield
+    guard_store_module._OAUTH_SECRET_PAYLOAD_PROCESS_CACHE.clear()
+    guard_store_module._OAUTH_HEALTH_RESULT_PROCESS_CACHE.clear()
+
+
+from codex_plugin_scanner.guard.store import GuardStore
+from codex_plugin_scanner.guard.store_evidence import EvidenceRecord
+
+
+def _incomplete_evidence_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        create table guard_evidence (
+          evidence_id text primary key,
+          action_id text,
+          request_id text,
+          harness text,
+          workspace text,
+          signal_id text,
+          category text,
+          severity text,
+          confidence real,
+          summary text,
+          details_json text,
+          created_at text
+        )
+        """
+    )
+
+
+def test_guard_store_repairs_missing_evidence_table_when_schema_v4_is_applied(tmp_path):
+    guard_home = tmp_path / "guard-home"
+    guard_home.mkdir()
+    database_path = guard_home / "guard.db"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("create table schema_migrations (version integer primary key, applied_at text not null)")
+        connection.execute("insert into schema_migrations (version, applied_at) values (4, '2026-01-01T00:00:00Z')")
+        connection.execute(
+            """
+            create table harness_installations (
+              harness text primary key,
+              active integer not null,
+              workspace text,
+              config_path text,
+              metadata_json text not null default '{}',
+              updated_at text not null
+            )
+            """
+        )
+
+    store = GuardStore(guard_home)
+    store.add_evidence(
+        EvidenceRecord(
+            evidence_id="evidence-1",
+            action_id="action-1",
+            request_id="request-1",
+            harness="codex",
+            workspace="/workspace",
+            signal_id="block",
+            category="supply-chain",
+            severity="high",
+            confidence=1.0,
+            summary="blocked package install",
+            action_identity="rule-123",
+        )
+    )
+
+    with sqlite3.connect(database_path) as connection:
+        row = connection.execute(
+            "select action_identity from guard_evidence where evidence_id = 'evidence-1'"
+        ).fetchone()
+
+    assert row is not None
+    assert row[0] == "rule-123"
+
+
+def test_guard_store_repairs_incomplete_evidence_table_missing_action_identity(tmp_path):
+    guard_home = tmp_path / "guard-home"
+    guard_home.mkdir()
+    database_path = guard_home / "guard.db"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("create table schema_migrations (version integer primary key, applied_at text not null)")
+        connection.execute("insert into schema_migrations (version, applied_at) values (4, '2026-01-01T00:00:00Z')")
+        _incomplete_evidence_table(connection)
+
+    store = GuardStore(guard_home)
+    store.add_evidence(
+        EvidenceRecord(
+            evidence_id="evidence-legacy",
+            action_id="action-legacy",
+            request_id="request-legacy",
+            harness="codex",
+            workspace="/workspace",
+            signal_id="ask",
+            category="supply-chain",
+            severity="medium",
+            confidence=0.8,
+            summary="package install requires review",
+            action_identity="exception-456",
+        )
+    )
+
+    with sqlite3.connect(database_path) as connection:
+        columns = {str(row[1]) for row in connection.execute("pragma table_info(guard_evidence)").fetchall()}
+        row = connection.execute(
+            "select action_identity from guard_evidence where evidence_id = 'evidence-legacy'"
+        ).fetchone()
+
+    assert "action_identity" in columns
+    assert row is not None
+    assert row[0] == "exception-456"
+
+
+def test_add_evidence_self_repairs_dropped_evidence_table(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("drop table guard_evidence")
+
+    store.add_evidence(
+        EvidenceRecord(
+            evidence_id="evidence-repair",
+            action_id="action-repair",
+            request_id="request-repair",
+            harness="codex",
+            workspace="/workspace",
+            signal_id="monitor",
+            category="supply-chain",
+            severity="low",
+            confidence=0.5,
+            summary="monitored package install",
+        )
+    )
+
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "select evidence_id from guard_evidence where evidence_id = 'evidence-repair'"
+        ).fetchone()
+
+    assert row is not None
+
+
+def test_oauth_secret_store_skips_system_keyring_when_macos_default_keychain_is_missing(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch, usable_macos_keychain=False)
+    monkeypatch.setattr(guard_store_module.sys, "platform", "darwin", raising=False)
+    SystemKeyringSecretStore._clear_macos_keychain_health_cache()
+    monkeypatch.setattr(
+        SystemKeyringSecretStore,
+        "_macos_default_keychain_path",
+        staticmethod(lambda: None),
+    )
+
+    secret_store = _build_oauth_secret_store(tmp_path / "guard-home")
+
+    assert SystemKeyringSecretStore._is_available() is False
+    assert isinstance(secret_store, EncryptedFileSecretStore)
+
+
+def test_oauth_secret_store_skips_system_keyring_when_macos_user_keychain_search_list_is_broken(
+    tmp_path,
+    monkeypatch,
+):
+    _install_fake_system_keyring(monkeypatch, usable_macos_keychain=False)
+    monkeypatch.setattr(guard_store_module.sys, "platform", "darwin", raising=False)
+    SystemKeyringSecretStore._clear_macos_keychain_health_cache()
+    usable_keychain = tmp_path / "Library" / "Keychains" / "login.keychain-db"
+    usable_keychain.parent.mkdir(parents=True, exist_ok=True)
+    usable_keychain.write_text("", encoding="utf-8")
+    missing_keychain = tmp_path / "Library" / "Keychains" / "legacy.keychain-db"
+
+    def fake_run(
+        command: list[str],
+        *,
+        check: bool,
+        capture_output: bool,
+        text: bool,
+        timeout: int,
+    ) -> subprocess.CompletedProcess[str]:
+        assert check is False
+        assert capture_output is True
+        assert text is True
+        assert timeout == 5
+        args = tuple(command[1:])
+        if args == ("default-keychain", "-d", "user"):
+            return subprocess.CompletedProcess(command, 0, stdout=f'"{usable_keychain}"\n', stderr="")
+        if args == ("list-keychains", "-d", "user"):
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=f'    "{usable_keychain}"\n    "{missing_keychain}"\n',
+                stderr="",
+            )
+        if args == ("show-keychain-info", str(usable_keychain)):
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected security command: {command!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    secret_store = _build_oauth_secret_store(tmp_path / "guard-home")
+
+    assert SystemKeyringSecretStore._is_available() is False
+    assert isinstance(secret_store, EncryptedFileSecretStore)
+
+
+def test_windows_oauth_refresh_lock_wraps_permission_error_as_blocking(monkeypatch):
+    class _FakeHandle:
+        def seek(self, _offset: int) -> None:
+            return None
+
+        def read(self, _size: int) -> bytes:
+            raise PermissionError("locked")
+
+        def write(self, _payload: bytes) -> int:
+            return 0
+
+        def flush(self) -> None:
+            return None
+
+        def fileno(self) -> int:
+            return 1
+
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=1,
+        locking=lambda _fd, _mode, _size: None,
+    )
+    monkeypatch.setattr(guard_store_module.os, "name", "nt", raising=False)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+
+    with pytest.raises(BlockingIOError):
+        guard_store_module._acquire_advisory_file_lock(_FakeHandle())
+
+
+def test_sync_credentials_are_not_persisted_in_plaintext_sqlite(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    store.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "secret-token-value",
+        "2026-04-19T00:00:00+00:00",
+    )
+
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute("select payload_json from sync_state where state_key = 'credentials'").fetchone()
+
+    assert row is not None
+    payload = json.loads(str(row[0]))
+    assert payload["sync_url"] == "https://hol.org/api/guard/receipts/sync"
+    assert isinstance(payload.get("token_ref"), str)
+    assert str(payload["token_ref"]).startswith("guard-cloud-token:")
+    assert isinstance(payload.get("token_sha256"), str)
+    assert "token" not in payload
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "secret-token-value",
+    }
+
+
+def test_legacy_plaintext_sync_payload_is_rejected_on_read(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            insert into sync_state (state_key, payload_json, updated_at)
+            values ('credentials', ?, ?)
+            on conflict(state_key) do update set payload_json = excluded.payload_json, updated_at = excluded.updated_at
+            """,
+            (
+                json.dumps(
+                    {
+                        "sync_url": "https://hol.org/api/guard/receipts/sync",
+                        "token": "legacy-token",
+                    }
+                ),
+                "2026-04-19T00:00:00+00:00",
+            ),
+        )
+
+    credentials = store.get_sync_credentials()
+    assert credentials is None
+
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute("select payload_json from sync_state where state_key = 'credentials'").fetchone()
+
+    payload = json.loads(str(row[0])) if row is not None else {}
+    assert payload == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "legacy-token",
+    }
+    assert "token_ref" not in payload
+    assert "token_sha256" not in payload
+
+
+def test_sync_credentials_are_scoped_per_guard_home(tmp_path):
+    home_a = tmp_path / "guard-home-a"
+    home_b = tmp_path / "guard-home-b"
+    store_a = GuardStore(home_a)
+    store_b = GuardStore(home_b)
+
+    store_a.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "token-a",
+        "2026-04-19T00:00:00+00:00",
+    )
+    store_b.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "token-b",
+        "2026-04-19T00:00:05+00:00",
+    )
+
+    assert store_a.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "token-a",
+    }
+    assert store_b.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "token-b",
+    }
+
+
+def test_set_sync_credentials_rejects_unallowlisted_sync_host(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+
+    with pytest.raises(ValueError, match="allowlisted HOL origin"):
+        store.set_sync_credentials(
+            "https://evil.example/api/guard/receipts/sync",
+            "secret-token-value",
+            "2026-04-19T00:00:00+00:00",
+        )
+
+
+def test_set_oauth_local_credentials_rejects_unallowlisted_issuer(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+
+    with pytest.raises(ValueError, match="allowlisted HOL origin"):
+        store.set_oauth_local_credentials(
+            issuer="https://evil.example",
+            client_id="guard-local-daemon",
+            refresh_token="refresh-token",
+            dpop_private_key_pem="private-key",
+            dpop_public_jwk={"kty": "EC"},
+            dpop_public_jwk_thumbprint="thumbprint",
+            now="2026-04-19T00:00:00+00:00",
+        )
+
+
+def test_legacy_token_reference_is_rejected_on_read(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    legacy_token = "legacy-token-ref"
+    legacy_ref = "guard-cloud-token"
+    store._secret_store.set_secret(legacy_ref, legacy_token)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            insert into sync_state (state_key, payload_json, updated_at)
+            values ('credentials', ?, ?)
+            on conflict(state_key) do update set payload_json = excluded.payload_json, updated_at = excluded.updated_at
+            """,
+            (
+                json.dumps(
+                    {
+                        "sync_url": "https://hol.org/api/guard/receipts/sync",
+                        "token_ref": legacy_ref,
+                        "token_sha256": hashlib.sha256(legacy_token.encode("utf-8")).hexdigest(),
+                    }
+                ),
+                "2026-04-19T00:00:00+00:00",
+            ),
+        )
+
+    credentials = store.get_sync_credentials()
+    assert credentials is None
+    assert store._secret_store.get_secret(store._sync_token_ref) is None
+
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute("select payload_json from sync_state where state_key = 'credentials'").fetchone()
+    payload = json.loads(str(row[0])) if row is not None else {}
+    assert payload["token_ref"] == legacy_ref
+
+
+def test_sync_token_rotation_with_same_url_clears_cloud_sync_payloads(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    store.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "first-token",
+        "2026-04-19T00:00:00+00:00",
+    )
+    store.set_sync_payload("policy", {"mode": "enforce"}, "2026-04-19T00:01:00+00:00")
+    store.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "rotated-token",
+        "2026-04-19T00:02:00+00:00",
+    )
+
+    assert store.get_sync_payload("policy") is None
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "rotated-token",
+    }
+
+
+def test_fallback_secret_store_uses_secondary_backend_when_primary_fails():
+    class FailingStore:
+        def set_secret(self, secret_id: str, value: str) -> None:
+            raise RuntimeError("primary unavailable")
+
+        def get_secret(self, secret_id: str) -> str | None:
+            raise RuntimeError("primary unavailable")
+
+    class MemoryStore:
+        def __init__(self) -> None:
+            self._data: dict[str, str] = {}
+
+        def set_secret(self, secret_id: str, value: str) -> None:
+            self._data[secret_id] = value
+
+        def get_secret(self, secret_id: str) -> str | None:
+            return self._data.get(secret_id)
+
+    store = FallbackSecretStore(FailingStore(), MemoryStore())
+    store.set_secret("guard-token", "value-123")
+
+    assert store.get_secret("guard-token") == "value-123"
+
+
+def test_fallback_secret_store_promotes_secret_to_primary():
+    class MemoryStore:
+        def __init__(self) -> None:
+            self._data: dict[str, str] = {}
+
+        def set_secret(self, secret_id: str, value: str) -> None:
+            self._data[secret_id] = value
+
+        def get_secret(self, secret_id: str) -> str | None:
+            return self._data.get(secret_id)
+
+    primary = MemoryStore()
+    fallback = MemoryStore()
+    fallback.set_secret("guard-token", "value-123")
+
+    store = FallbackSecretStore(primary, fallback)
+
+    assert store.get_secret("guard-token") == "value-123"
+    assert primary.get_secret("guard-token") is None
+
+    store.promote_secret("guard-token", "value-123")
+
+    assert primary.get_secret("guard-token") == "value-123"
+
+
+def test_fallback_secret_store_logs_delete_failures(caplog):
+    class FailingStore:
+        def delete_secret(self, secret_id: str) -> None:
+            raise RuntimeError(f"cannot delete {secret_id}")
+
+    class MemoryStore:
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+
+        def delete_secret(self, secret_id: str) -> None:
+            self.deleted.append(secret_id)
+
+    fallback = MemoryStore()
+    store = FallbackSecretStore(FailingStore(), fallback)
+
+    caplog.set_level(logging.WARNING, logger="codex_plugin_scanner.guard.store")
+    store.delete_secret("guard-token")
+
+    assert fallback.deleted == ["guard-token"]
+    assert "Failed to delete Guard secret from FailingStore" in caplog.text
+    assert "guard-token" not in caplog.text
+
+
+def _install_fake_sync_keychain(monkeypatch) -> dict[tuple[str, str], str]:
+    secrets: dict[tuple[str, str], str] = {}
+
+    monkeypatch.setattr(
+        KeychainSecretStore,
+        "set_secret",
+        lambda self, secret_id, value: secrets.__setitem__((self.service_name, secret_id), value),
+    )
+    monkeypatch.setattr(
+        KeychainSecretStore,
+        "get_secret",
+        lambda self, secret_id: secrets.get((self.service_name, secret_id)),
+    )
+    monkeypatch.setattr(
+        KeychainSecretStore,
+        "delete_secret",
+        lambda self, secret_id: secrets.pop((self.service_name, secret_id), None),
+    )
+    return secrets
+
+
+def test_keychain_secret_store_rejects_cli_secret_writes(monkeypatch):
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+
+    def fake_run(
+        args: list[str],
+        *,
+        check: bool,
+        capture_output: bool,
+        text: bool,
+        **kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("keychain writes must not shell out with secret material")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="argv exposure"):
+        KeychainSecretStore("hol-guard.sync").set_secret("guard-token", "secret-value")
+
+
+def test_secret_store_prefers_encrypted_file_backend_when_keychain_is_available_outside_macos(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(guard_store_module.sys, "platform", "linux", raising=False)
+
+    secret_store = _build_secret_store(guard_home)
+
+    assert isinstance(secret_store, FallbackSecretStore)
+    assert isinstance(secret_store.primary, EncryptedFileSecretStore)
+    assert isinstance(secret_store.fallback, KeychainSecretStore)
+
+
+def test_secret_store_prefers_keychain_backend_when_keychain_is_available_on_macos(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(guard_store_module.sys, "platform", "darwin", raising=False)
+
+    secret_store = _build_secret_store(guard_home)
+
+    assert isinstance(secret_store, FallbackSecretStore)
+    assert isinstance(secret_store.primary, KeychainSecretStore)
+    assert isinstance(secret_store.fallback, EncryptedFileSecretStore)
+
+
+def test_oauth_secret_store_prefers_system_keyring_backend_when_available(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    _install_fake_system_keyring(monkeypatch)
+
+    secret_store = _build_oauth_secret_store(guard_home)
+
+    assert isinstance(secret_store, FallbackSecretStore)
+    assert isinstance(secret_store.primary, SystemKeyringSecretStore)
+    assert isinstance(secret_store.fallback, EncryptedFileSecretStore)
+
+
+def test_encrypted_file_secret_store_secures_secret_directory_permissions(tmp_path):
+    secret_store = EncryptedFileSecretStore(tmp_path / "guard-home")
+
+    secret_store.set_secret("guard-token", "value-123")
+
+    assert secret_store.base_dir.stat().st_mode & 0o777 == 0o700
+    assert secret_store.key_path.stat().st_mode & 0o777 == 0o600
+    assert secret_store._path_for("guard-token").stat().st_mode & 0o777 == 0o600
+
+
+def test_encrypted_file_secret_store_writes_key_and_payload_atomically(tmp_path, monkeypatch):
+    secret_store = EncryptedFileSecretStore(tmp_path / "guard-home")
+    recorded_replacements: list[tuple[str, str]] = []
+    original_replace = os.replace
+
+    def tracking_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        recorded_replacements.append((os.fspath(src), os.fspath(dst)))
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", tracking_replace)
+
+    secret_store.set_secret("guard-token", "value-123")
+
+    assert any(dst.endswith("key.bin") for _, dst in recorded_replacements)
+    assert any(dst.endswith("guard-token.enc") for _, dst in recorded_replacements)
+
+
+def test_sync_credentials_do_not_shell_out_to_keychain_when_file_store_is_available(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+
+    def fail_on_keychain(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("keychain should not be used for sync credential writes")
+
+    monkeypatch.setattr(subprocess, "run", fail_on_keychain)
+    GuardStore(guard_home)
+
+
+def test_sync_credentials_fall_back_when_keychain_cli_rejects_writes_on_macos(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(guard_store_module.sys, "platform", "darwin", raising=False)
+    store = GuardStore(guard_home)
+
+    store.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "access-secret-value",
+        "2026-06-01T00:00:00+00:00",
+        workspace_id="workspace-123",
+    )
+
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "access-secret-value",
+    }
+
+
+def test_get_sync_credentials_keeps_legacy_file_secret_when_keychain_cli_rejects_writes_on_macos(
+    tmp_path,
+    monkeypatch,
+):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: False))
+    legacy_store = GuardStore(guard_home)
+    legacy_store.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "legacy-access-secret",
+        "2026-06-01T00:00:00+00:00",
+        workspace_id="workspace-123",
+    )
+
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(guard_store_module.sys, "platform", "darwin", raising=False)
+    migrated_store = GuardStore(guard_home)
+
+    assert migrated_store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "legacy-access-secret",
+    }
+
+
+def test_oauth_local_credentials_do_not_shell_out_to_keychain_when_system_keyring_is_available(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    _install_fake_system_keyring(monkeypatch)
+
+    def fail_on_keychain(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("keychain should not be used for OAuth credential writes")
+
+    monkeypatch.setattr(subprocess, "run", fail_on_keychain)
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    assert store.get_oauth_local_credentials() is not None
+
+
+def test_guard_store_secures_guard_home_and_database_permissions(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX-only permission assertions")
+
+    store = GuardStore(tmp_path / "guard-home")
+
+    assert store.guard_home.stat().st_mode & 0o777 == 0o700
+    assert store.path.stat().st_mode & 0o777 == 0o600
+
+
+def test_guard_store_repairs_existing_guard_home_and_database_permissions(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX-only permission assertions")
+
+    guard_home = tmp_path / "guard-home"
+    guard_home.mkdir(parents=True, exist_ok=True)
+    os.chmod(guard_home, 0o755)
+    database_path = guard_home / "guard.db"
+    sqlite3.connect(database_path).close()
+    os.chmod(database_path, 0o644)
+    for name in ("guard.db-wal", "guard.db-shm", "guard.db-journal"):
+        sidecar = guard_home / name
+        sidecar.write_text("", encoding="utf-8")
+        os.chmod(sidecar, 0o666)
+
+    store = GuardStore(guard_home)
+
+    assert store.guard_home.stat().st_mode & 0o777 == 0o700
+    assert store.path.stat().st_mode & 0o777 == 0o600
+    for name in ("guard.db-wal", "guard.db-shm", "guard.db-journal"):
+        sidecar = guard_home / name
+        if sidecar.exists():
+            assert sidecar.stat().st_mode & 0o777 == 0o600
+
+
+def test_sync_credential_health_reports_backend_and_workspace(tmp_path, monkeypatch):
+    store = GuardStore(tmp_path / "guard-home")
+
+    assert store.get_sync_credential_health() == {
+        "configured": False,
+        "state": "not_configured",
+        "backend": "encrypted-file",
+        "fallback_backend": None,
+    }
+
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(guard_store_module.sys, "platform", "darwin", raising=False)
+    sync_keychain = _install_fake_sync_keychain(monkeypatch)
+    keychain_store = GuardStore(tmp_path / "guard-home-keychain")
+    keychain_store.set_sync_credentials(
+        "https://hol.org/api/guard/receipts/sync",
+        "access-secret-value",
+        "2026-06-01T00:00:00+00:00",
+        workspace_id="workspace-123",
+    )
+
+    assert sync_keychain[("hol-guard.sync", keychain_store._sync_token_ref)] == "access-secret-value"
+    assert keychain_store.get_sync_credential_health() == {
+        "configured": True,
+        "state": "healthy",
+        "backend": "keychain",
+        "fallback_backend": "encrypted-file",
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "workspace_id": "workspace-123",
+    }
+
+    sync_keychain[("hol-guard.sync", keychain_store._sync_token_ref)] = "tampered-secret"
+    assert keychain_store.get_sync_credential_health() == {
+        "configured": True,
+        "state": "degraded",
+        "backend": "keychain",
+        "fallback_backend": "encrypted-file",
+    }
+
+
+def test_oauth_local_credentials_are_not_persisted_in_plaintext_sqlite(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "x-value",
+            "y": "y-value",
+            "alg": "ES256",
+            "use": "sig",
+        },
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "select payload_json from sync_state where state_key = 'oauth_local_credentials'"
+        ).fetchone()
+
+    assert row is not None
+    payload = json.loads(str(row[0]))
+    assert payload["issuer"] == "https://hol.org"
+    assert payload["client_id"] == "guard-local-daemon"
+    assert payload["grant_id"] == "grant-123"
+    assert payload["machine_id"] == "machine-123"
+    assert payload["workspace_id"] == "workspace-123"
+    assert payload["credentials_ref"].startswith("guard-oauth-local-credentials:")
+    assert isinstance(payload.get("credentials_sha256"), str)
+    assert "refresh_token" not in payload
+    assert "dpop_private_key_pem" not in payload
+    assert "dpop_public_jwk" not in payload
+    assert "dpop_public_jwk_thumbprint" not in payload
+
+    assert store.get_oauth_local_credentials() == {
+        "issuer": "https://hol.org",
+        "client_id": "guard-local-daemon",
+        "refresh_token": "refresh-secret-value",
+        "dpop_private_key_pem": "-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        "dpop_public_jwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "x-value",
+            "y": "y-value",
+            "alg": "ES256",
+            "use": "sig",
+        },
+        "dpop_public_jwk_thumbprint": "thumbprint-123",
+        "grant_id": "grant-123",
+        "machine_id": "machine-123",
+        "workspace_id": "workspace-123",
+    }
+    assert store.get_cloud_workspace_id() == "workspace-123"
+
+
+def test_clear_oauth_local_credentials_preserves_local_receipt_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: False))
+
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "x-value",
+            "y": "y-value",
+            "alg": "ES256",
+            "use": "sig",
+        },
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        runtime_id="hol-guard",
+        runtime_label="HOL Guard CLI",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    store.add_receipt(
+        GuardReceipt(
+            receipt_id="receipt-1",
+            timestamp="2026-06-01T00:05:00+00:00",
+            harness="codex",
+            artifact_id="artifact-1",
+            artifact_hash="sha256:artifact",
+            policy_decision="allow",
+            capabilities_summary="safe",
+            changed_capabilities=("stdio",),
+            provenance_summary="known-good",
+        )
+    )
+
+    store.clear_oauth_local_credentials()
+
+    assert store.get_oauth_local_credentials() is None
+    assert store.count_receipts() == 1
+    assert store.get_receipt("receipt-1") is not None
+
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "select payload_json from sync_state where state_key = 'oauth_local_credentials'"
+        ).fetchone()
+
+    assert row is None
+    assert list((guard_home / "secrets").glob("guard-oauth-*.enc")) == []
+
+
+def test_oauth_local_credentials_use_encrypted_file_fallback_when_system_keyring_write_fails(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    fake_keyring = _install_fake_system_keyring(monkeypatch)
+    fake_keyring.fail_on_set = True
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    secrets_dir = guard_home / "secrets"
+    assert secrets_dir.exists()
+    assert any(path.name.endswith(".enc") for path in secrets_dir.iterdir())
+    assert store.get_oauth_local_credentials() is not None
+
+
+def test_oauth_local_credential_health_reports_backend_and_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr(SystemKeyringSecretStore, "_is_available", classmethod(lambda cls: False))
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+
+    assert store.get_oauth_local_credential_health() == {
+        "configured": False,
+        "state": "not_configured",
+        "backend": "encrypted-file",
+        "fallback_backend": None,
+    }
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    assert store.get_oauth_local_credential_health() == {
+        "configured": True,
+        "state": "healthy",
+        "backend": "encrypted-file",
+        "fallback_backend": None,
+        "issuer": "https://hol.org",
+        "client_id": "guard-local-daemon",
+        "grant_id": "grant-123",
+        "machine_id": "machine-123",
+        "workspace_id": "workspace-123",
+    }
+
+    monkeypatch.setattr(
+        store,
+        "_promote_secret_to_primary",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("health check must not promote secrets")),
+    )
+    assert store.get_oauth_local_credential_health()["state"] == "healthy"
+
+
+def test_oauth_local_credential_health_reports_system_keyring_backend(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    store = GuardStore(tmp_path / "guard-home")
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    assert store.get_oauth_local_credential_health() == {
+        "configured": True,
+        "state": "healthy",
+        "backend": "system-keyring",
+        "fallback_backend": "encrypted-file",
+        "issuer": "https://hol.org",
+        "client_id": "guard-local-daemon",
+        "grant_id": "grant-123",
+        "machine_id": "machine-123",
+        "workspace_id": "workspace-123",
+    }
+
+
+def test_oauth_local_credentials_mirror_secret_into_encrypted_fallback_store(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    monkeypatch.setattr(SystemKeyringSecretStore, "_load_keyring_module", staticmethod(lambda: None))
+    headless_store = GuardStore(guard_home)
+
+    credentials = headless_store.get_oauth_local_credentials()
+
+    assert credentials is not None
+    assert credentials["refresh_token"] == "refresh-secret-value"
+    assert headless_store.get_oauth_local_credential_health()["state"] == "healthy"
+
+
+def test_set_oauth_local_credentials_skips_keyring_rewrite_when_secret_material_is_unchanged(tmp_path, monkeypatch):
+    fake_keyring = _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+
+    refresh_token = "refresh-token-1"
+    rotated_refresh_token = "refresh-token-2"
+    key_material = "key-material-1"
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token=refresh_token,
+        dpop_private_key_pem=key_material,
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        supply_chain_plan_id="starter",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    assert fake_keyring.set_password_calls_by_service.get("hol-guard.oauth", 0) == 1
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token=refresh_token,
+        dpop_private_key_pem=key_material,
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        supply_chain_firewall=True,
+        supply_chain_plan_id="team",
+        now="2026-06-01T00:05:00+00:00",
+    )
+
+    assert fake_keyring.set_password_calls_by_service.get("hol-guard.oauth", 0) == 1
+    credentials = store.get_oauth_local_credentials()
+
+    assert credentials is not None
+    assert credentials["refresh_token"] == refresh_token
+    assert credentials["dpop_private_key_pem"] == key_material
+    assert credentials["supply_chain_firewall"] is True
+    assert credentials["supply_chain_plan_id"] == "team"
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token=rotated_refresh_token,
+        dpop_private_key_pem=key_material,
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        supply_chain_firewall=True,
+        supply_chain_plan_id="team",
+        now="2026-06-01T00:10:00+00:00",
+    )
+
+    assert fake_keyring.set_password_calls_by_service.get("hol-guard.oauth", 0) == 2
+    rotated_credentials = store.get_oauth_local_credentials()
+
+    assert rotated_credentials is not None
+    assert rotated_credentials["refresh_token"] == rotated_refresh_token
+
+
+def test_get_oauth_local_credentials_prefers_validated_encrypted_fallback_before_keyring(tmp_path, monkeypatch):
+    fake_keyring = _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+    assert isinstance(store._oauth_secret_store.fallback, EncryptedFileSecretStore)
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    fallback_reads = 0
+    original_fallback_get_secret = store._oauth_secret_store.fallback.get_secret
+
+    def count_fallback_reads(secret_id: str) -> str | None:
+        nonlocal fallback_reads
+        fallback_reads += 1
+        return original_fallback_get_secret(secret_id)
+
+    monkeypatch.setattr(store._oauth_secret_store.fallback, "get_secret", count_fallback_reads)
+
+    credentials = store.get_oauth_local_credentials()
+    repeated_credentials = store.get_oauth_local_credentials()
+
+    assert credentials is not None
+    assert repeated_credentials is not None
+    assert credentials["refresh_token"] == "refresh-secret-value"
+    assert store.get_cloud_sync_profile() == {
+        "auth_mode": "oauth",
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "workspace_id": "workspace-123",
+    }
+    assert fallback_reads == 1
+    assert fake_keyring.get_password_calls_by_service.get("hol-guard.oauth", 0) == 0
+
+
+def test_get_oauth_local_credentials_fails_closed_when_fallback_hash_is_stale(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    oauth_payload = store.get_sync_payload("oauth_local_credentials")
+    assert isinstance(oauth_payload, dict)
+    oauth_payload["credentials_sha256"] = "pbkdf2-sha256$" + ("0" * 64)
+    store.set_sync_payload("oauth_local_credentials", oauth_payload, "2026-06-01T00:01:00+00:00")
+
+    def fail_primary_lookup(_secret_id: str, *, timeout_seconds: float) -> str | None:
+        assert timeout_seconds > 0
+        return None
+
+    monkeypatch.setattr(store._oauth_secret_store.primary, "get_secret_with_timeout", fail_primary_lookup)
+
+    assert store.get_oauth_local_credentials() is None
+    assert store.get_oauth_local_credential_health()["state"] == "degraded"
+
+
+def test_get_oauth_local_credentials_recovers_from_timed_primary_lookup_when_fallback_hash_is_stale(
+    tmp_path,
+    monkeypatch,
+):
+    fake_keyring = _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    oauth_payload = store.get_sync_payload("oauth_local_credentials")
+    assert isinstance(oauth_payload, dict)
+    secret_id = str(oauth_payload["credentials_ref"])
+    original_secret = fake_keyring.get_password("hol-guard.oauth", secret_id)
+    assert isinstance(original_secret, str)
+    updated_secret_payload = json.loads(original_secret)
+    assert isinstance(updated_secret_payload, dict)
+    updated_secret_payload["refresh_token"] = "refresh-secret-value-rotated"
+    updated_secret = json.dumps(updated_secret_payload)
+    fake_keyring.set_password("hol-guard.oauth", secret_id, updated_secret)
+    oauth_payload["credentials_sha256"] = guard_store_module._secret_fingerprint(updated_secret)
+    store.set_sync_payload("oauth_local_credentials", oauth_payload, "2026-06-01T00:01:00+00:00")
+
+    assert isinstance(store._oauth_secret_store.primary, SystemKeyringSecretStore)
+    primary_secret = fake_keyring.get_password("hol-guard.oauth", secret_id)
+    assert isinstance(primary_secret, str)
+    monkeypatch.setattr(
+        store._oauth_secret_store.primary,
+        "get_secret",
+        lambda _secret_id: (_ for _ in ()).throw(AssertionError("plain primary lookup should not run")),
+    )
+    monkeypatch.setattr(
+        store._oauth_secret_store.primary,
+        "get_secret_with_timeout",
+        lambda _secret_id, *, timeout_seconds: primary_secret,
+    )
+
+    primary_reads = 0
+
+    def count_primary_reads(_secret_id: str, *, timeout_seconds: float) -> str | None:
+        nonlocal primary_reads
+        primary_reads += 1
+        return primary_secret
+
+    monkeypatch.setattr(store._oauth_secret_store.primary, "get_secret_with_timeout", count_primary_reads)
+
+    credentials = store.get_oauth_local_credentials(allow_primary=True)
+    repeated_credentials = store.get_oauth_local_credentials(allow_primary=True)
+
+    assert credentials is not None
+    assert repeated_credentials is not None
+    assert credentials["refresh_token"] == "refresh-secret-value-rotated"
+    assert primary_reads == 1
+    assert store.get_oauth_local_credential_health()["state"] == "healthy"
+
+
+def test_get_recoverable_oauth_local_credentials_uses_encrypted_fallback_when_hash_is_stale(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    oauth_payload = store.get_sync_payload("oauth_local_credentials")
+    assert isinstance(oauth_payload, dict)
+    oauth_payload["credentials_sha256"] = "pbkdf2-sha256$" + ("0" * 64)
+    store.set_sync_payload("oauth_local_credentials", oauth_payload, "2026-06-01T00:01:00+00:00")
+
+    assert store.get_oauth_local_credentials() is None
+
+    recoverable = store.get_recoverable_oauth_local_credentials()
+
+    assert recoverable is not None
+    assert recoverable["refresh_token"] == "refresh-secret-value"
+    assert recoverable["workspace_id"] == "workspace-123"
+
+
+def test_set_oauth_local_credentials_does_not_use_generic_secret_promotion(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+
+    monkeypatch.setattr(
+        store,
+        "_promote_secret_to_primary",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("OAuth writes must not use generic promotion")),
+    )
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+
+    monkeypatch.setattr(SystemKeyringSecretStore, "_load_keyring_module", staticmethod(lambda: None))
+    headless_store = GuardStore(guard_home)
+
+    assert headless_store.get_oauth_local_credentials() is not None
+
+
+def test_set_oauth_local_credentials_rejects_incomplete_fallback_mirror(tmp_path, monkeypatch, caplog):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+
+    def fail_fallback_set_secret(secret_id: str, value: str) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store._oauth_secret_store.fallback, "set_secret", fail_fallback_set_secret)
+    caplog.set_level(logging.WARNING, logger="codex_plugin_scanner.guard.store")
+
+    try:
+        store.set_oauth_local_credentials(
+            issuer="https://hol.org",
+            client_id="guard-local-daemon",
+            refresh_token="refresh-secret-value",
+            dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+            dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+            dpop_public_jwk_thumbprint="thumbprint-123",
+            grant_id="grant-123",
+            machine_id="machine-123",
+            workspace_id="workspace-123",
+            now="2026-06-01T00:00:00+00:00",
+        )
+    except RuntimeError as error:
+        assert str(error) == "Guard could not persist local Guard Cloud authorization into the encrypted local store."
+    else:
+        raise AssertionError("OAuth persistence should fail when the encrypted fallback mirror is missing")
+
+    assert store.get_sync_payload("oauth_local_credentials") is None
+    assert store.get_oauth_local_credentials() is None
+    assert "Failed to mirror OAuth credentials into encrypted fallback store" in caplog.text
+
+
+def test_get_oauth_local_credentials_backfills_encrypted_fallback_for_legacy_keyring_only_state(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+    store._oauth_secret_store.fallback.delete_secret(store._oauth_local_credentials_ref)
+
+    credentials = store.get_oauth_local_credentials(allow_primary=True)
+
+    assert credentials is not None
+    assert store._oauth_secret_store.fallback.get_secret(store._oauth_local_credentials_ref) is not None
+
+    monkeypatch.setattr(SystemKeyringSecretStore, "_load_keyring_module", staticmethod(lambda: None))
+    headless_store = GuardStore(guard_home)
+
+    assert headless_store.get_oauth_local_credentials(allow_primary=False) is not None
+
+
+def test_oauth_local_credentials_preserve_previous_material_on_partial_secret_write_failure(tmp_path, monkeypatch):
+    store = GuardStore(tmp_path / "guard-home")
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="old-refresh-token",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nold-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "old-x", "y": "old-y"},
+        dpop_public_jwk_thumbprint="old-thumbprint",
+        grant_id="grant-old",
+        machine_id="machine-old",
+        workspace_id="workspace-old",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    original_set_secret = store._oauth_secret_store.set_secret
+    write_calls: list[str] = []
+
+    def fail_on_first_write(secret_id: str, value: str) -> None:
+        write_calls.append(secret_id)
+        if len(write_calls) == 1:
+            raise RuntimeError("secret write failed")
+        original_set_secret(secret_id, value)
+
+    monkeypatch.setattr(store._oauth_secret_store, "set_secret", fail_on_first_write)
+
+    try:
+        store.set_oauth_local_credentials(
+            issuer="https://hol.org",
+            client_id="guard-local-daemon",
+            refresh_token="new-refresh-token",
+            dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nnew-key-material\n-----END PRIVATE KEY-----\n",
+            dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "new-x", "y": "new-y"},
+            dpop_public_jwk_thumbprint="new-thumbprint",
+            grant_id="grant-new",
+            machine_id="machine-new",
+            workspace_id="workspace-new",
+            now="2026-06-01T00:05:00+00:00",
+        )
+    except RuntimeError as error:
+        assert str(error) == "secret write failed"
+    else:
+        raise AssertionError("OAuth secret write should fail in this regression test")
+
+    assert store.get_oauth_local_credentials() == {
+        "issuer": "https://hol.org",
+        "client_id": "guard-local-daemon",
+        "refresh_token": "old-refresh-token",
+        "dpop_private_key_pem": "-----BEGIN PRIVATE KEY-----\nold-key-material\n-----END PRIVATE KEY-----\n",
+        "dpop_public_jwk": {"kty": "EC", "crv": "P-256", "x": "old-x", "y": "old-y"},
+        "dpop_public_jwk_thumbprint": "old-thumbprint",
+        "grant_id": "grant-old",
+        "machine_id": "machine-old",
+        "workspace_id": "workspace-old",
+    }
+
+
+def test_validated_keychain_fallback_reads_are_migrated_into_encrypted_file_store(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+
+    keychain_reads = 0
+
+    def keychain_lookup(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal keychain_reads
+        keychain_reads += 1
+        return subprocess.CompletedProcess(
+            args=["/usr/bin/security"],
+            returncode=0,
+            stdout="legacy-token\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", keychain_lookup)
+    store = GuardStore(guard_home)
+
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            insert into sync_state (state_key, payload_json, updated_at)
+            values ('credentials', ?, ?)
+            on conflict(state_key) do update set payload_json = excluded.payload_json, updated_at = excluded.updated_at
+            """,
+            (
+                json.dumps(
+                    {
+                        "sync_url": "https://hol.org/api/guard/receipts/sync",
+                        "token_ref": store._sync_token_ref,
+                        "token_sha256": hashlib.sha256(b"legacy-token").hexdigest(),
+                    }
+                ),
+                "2026-04-19T00:00:00+00:00",
+            ),
+        )
+
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "legacy-token",
+    }
+    assert keychain_reads == 1
+    assert any((guard_home / "secrets").glob("*.enc"))
+
+    def fail_on_keychain(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("fallback keychain should not be used after migration")
+
+    monkeypatch.setattr(subprocess, "run", fail_on_keychain)
+
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "legacy-token",
+    }
+
+
+def test_invalid_keychain_fallback_token_is_not_migrated_into_encrypted_file_store(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+
+    keychain_reads = 0
+
+    def keychain_lookup(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal keychain_reads
+        keychain_reads += 1
+        return subprocess.CompletedProcess(
+            args=["/usr/bin/security"],
+            returncode=0,
+            stdout="stale-token\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", keychain_lookup)
+    store = GuardStore(guard_home)
+
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            insert into sync_state (state_key, payload_json, updated_at)
+            values ('credentials', ?, ?)
+            on conflict(state_key) do update set payload_json = excluded.payload_json, updated_at = excluded.updated_at
+            """,
+            (
+                json.dumps(
+                    {
+                        "sync_url": "https://hol.org/api/guard/receipts/sync",
+                        "token_ref": store._sync_token_ref,
+                        "token_sha256": hashlib.sha256(b"fresh-token").hexdigest(),
+                    }
+                ),
+                "2026-04-19T00:00:00+00:00",
+            ),
+        )
+
+    assert store.get_sync_credentials() is None
+    assert keychain_reads == 1
+    assert list((guard_home / "secrets").glob("*.enc")) == []
+
+    assert store.get_sync_credentials() is None
+    assert keychain_reads == 2
+    assert list((guard_home / "secrets").glob("*.enc")) == []
+
+
+def test_stale_file_token_does_not_block_valid_keychain_token_migration(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+
+    keychain_reads = 0
+
+    def keychain_lookup(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal keychain_reads
+        keychain_reads += 1
+        return subprocess.CompletedProcess(
+            args=["/usr/bin/security"],
+            returncode=0,
+            stdout="fresh-token\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", keychain_lookup)
+    store = GuardStore(guard_home)
+    store._secret_store.set_secret(store._sync_token_ref, "stale-token")
+
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            insert into sync_state (state_key, payload_json, updated_at)
+            values ('credentials', ?, ?)
+            on conflict(state_key) do update set payload_json = excluded.payload_json, updated_at = excluded.updated_at
+            """,
+            (
+                json.dumps(
+                    {
+                        "sync_url": "https://hol.org/api/guard/receipts/sync",
+                        "token_ref": store._sync_token_ref,
+                        "token_sha256": hashlib.sha256(b"fresh-token").hexdigest(),
+                    }
+                ),
+                "2026-04-19T00:00:00+00:00",
+            ),
+        )
+
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "fresh-token",
+    }
+    assert keychain_reads == 1
+    assert store._secret_store.get_secret(store._sync_token_ref) == "fresh-token"
+
+
+def test_valid_file_token_does_not_query_keychain_fallback(tmp_path, monkeypatch):
+    guard_home = tmp_path / "guard-home"
+    monkeypatch.setattr(KeychainSecretStore, "_is_available", staticmethod(lambda: True))
+
+    def fail_on_keychain(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("keychain fallback should not run when file secret is valid")
+
+    monkeypatch.setattr(subprocess, "run", fail_on_keychain)
+    store = GuardStore(guard_home)
+    store._secret_store.set_secret(store._sync_token_ref, "fresh-token")
+
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            """
+            insert into sync_state (state_key, payload_json, updated_at)
+            values ('credentials', ?, ?)
+            on conflict(state_key) do update set payload_json = excluded.payload_json, updated_at = excluded.updated_at
+            """,
+            (
+                json.dumps(
+                    {
+                        "sync_url": "https://hol.org/api/guard/receipts/sync",
+                        "token_ref": store._sync_token_ref,
+                        "token_sha256": hashlib.sha256(b"fresh-token").hexdigest(),
+                    }
+                ),
+                "2026-04-19T00:00:00+00:00",
+            ),
+        )
+
+    assert store.get_sync_credentials() == {
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "token": "fresh-token",
+    }
+
+
+def test_device_identity_and_label_management_are_persistent(tmp_path):
+    store = GuardStore(tmp_path / "guard-home")
+    original = store.get_device_metadata()
+    assert original["installation_id"]
+    assert original["device_label"]
+
+    renamed = store.set_device_label("VPS - Guard Runtime", "2026-04-19T01:00:00+00:00")
+    assert renamed["device_label"] == "VPS - Guard Runtime"
+
+    rotated = store.rotate_installation_id("2026-04-19T02:00:00+00:00")
+    assert rotated["device_label"] == "VPS - Guard Runtime"
+    assert rotated["installation_id"] != original["installation_id"]
+
+
+def test_get_oauth_local_credential_health_avoids_primary_keychain_reads(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+    store._oauth_secret_store.fallback.delete_secret(store._oauth_local_credentials_ref)
+
+    primary_reads = 0
+
+    def count_primary_reads(_secret_id: str, *, timeout_seconds: float) -> str | None:
+        nonlocal primary_reads
+        primary_reads += 1
+        return store._oauth_secret_store.primary.get_secret(_secret_id)
+
+    monkeypatch.setattr(store._oauth_secret_store.primary, "get_secret_with_timeout", count_primary_reads)
+
+    for _ in range(10):
+        health = store.get_oauth_local_credential_health()
+        assert health["state"] == "degraded"
+
+    assert primary_reads == 0
+
+
+def test_oauth_secret_payload_process_cache_is_shared_across_store_instances(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+    store._oauth_secret_store.fallback.delete_secret(store._oauth_local_credentials_ref)
+
+    primary_reads = 0
+
+    def count_primary_reads(_secret_id: str, *, timeout_seconds: float) -> str | None:
+        nonlocal primary_reads
+        primary_reads += 1
+        return store._oauth_secret_store.primary.get_secret(_secret_id)
+
+    monkeypatch.setattr(store._oauth_secret_store.primary, "get_secret_with_timeout", count_primary_reads)
+
+    assert store.get_oauth_local_credentials(allow_primary=True) is not None
+    assert primary_reads == 1
+
+    second_store = GuardStore(guard_home)
+    assert second_store.get_oauth_local_credentials(allow_primary=True) is not None
+    assert primary_reads == 1
+
+
+def test_repair_oauth_local_credential_storage_from_primary_repairs_stale_encrypted_fallback(tmp_path, monkeypatch):
+    fake_keyring = _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    oauth_payload = store.get_sync_payload("oauth_local_credentials")
+    assert isinstance(oauth_payload, dict)
+    secret_id = str(oauth_payload["credentials_ref"])
+    rotated_secret_payload = json.loads(fake_keyring.get_password("hol-guard.oauth", secret_id) or "{}")
+    rotated_secret_payload["refresh_token"] = "refresh-secret-value-rotated"
+    rotated_secret = json.dumps(rotated_secret_payload)
+    fake_keyring.set_password("hol-guard.oauth", secret_id, rotated_secret)
+    oauth_payload["credentials_sha256"] = guard_store_module._secret_fingerprint(rotated_secret)
+    store.set_sync_payload("oauth_local_credentials", oauth_payload, "2026-06-01T00:01:00+00:00")
+
+    primary_reads = 0
+    original = store._oauth_secret_store.primary.get_secret_with_timeout
+
+    def count_primary_reads(_secret_id: str, *, timeout_seconds: float) -> str | None:
+        nonlocal primary_reads
+        primary_reads += 1
+        return original(_secret_id, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(store._oauth_secret_store.primary, "get_secret_with_timeout", count_primary_reads)
+
+    assert store.get_oauth_local_credential_health()["state"] == "degraded"
+    assert store.repair_oauth_local_credential_storage_from_primary() is True
+    health = store.get_oauth_local_credential_health()
+    repeated_health = store.get_oauth_local_credential_health()
+
+    assert health["state"] == "healthy"
+    assert repeated_health["state"] == "healthy"
+    assert primary_reads == 1
+    assert store._oauth_secret_store.fallback.get_secret(secret_id) == rotated_secret
+
+    second_store = GuardStore(guard_home)
+    assert second_store.repair_oauth_local_credential_storage_from_primary() is False
+    assert primary_reads == 1
+
+
+def test_get_cloud_sync_profile_uses_oauth_metadata_without_primary_keychain_reads(tmp_path, monkeypatch):
+    _install_fake_system_keyring(monkeypatch)
+    guard_home = tmp_path / "guard-home"
+    store = GuardStore(guard_home)
+    store.set_oauth_local_credentials(
+        issuer="https://hol.org",
+        client_id="guard-local-daemon",
+        refresh_token="refresh-secret-value",
+        dpop_private_key_pem="-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----\n",
+        dpop_public_jwk={"kty": "EC", "crv": "P-256", "x": "x-value", "y": "y-value", "alg": "ES256", "use": "sig"},
+        dpop_public_jwk_thumbprint="thumbprint-123",
+        grant_id="grant-123",
+        machine_id="machine-123",
+        workspace_id="workspace-123",
+        now="2026-06-01T00:00:00+00:00",
+    )
+    assert isinstance(store._oauth_secret_store, FallbackSecretStore)
+    assert store.get_oauth_local_credential_health()["state"] == "healthy"
+
+    primary_reads = 0
+
+    def count_primary_reads(_secret_id: str, *, timeout_seconds: float) -> str | None:
+        nonlocal primary_reads
+        primary_reads += 1
+        return store._oauth_secret_store.primary.get_secret(_secret_id)
+
+    monkeypatch.setattr(store._oauth_secret_store.primary, "get_secret_with_timeout", count_primary_reads)
+
+    profile = store.get_cloud_sync_profile()
+
+    assert profile == {
+        "auth_mode": "oauth",
+        "sync_url": "https://hol.org/api/guard/receipts/sync",
+        "workspace_id": "workspace-123",
+    }
+    assert primary_reads == 0
